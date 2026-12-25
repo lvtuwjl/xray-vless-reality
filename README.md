@@ -155,10 +155,15 @@ bash <(curl -L git.io/warp.sh) 4
 
 </details>
 
-# Uninstall
+# Uninstall (一键彻底卸载)
 ```
-bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ remove --purge
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) uninstall
 ```
+如需跳过回车确认直接卸载：
+```
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) uninstall -y
+```
+*(会自动停止并清理 Xray 程序/服务/配置/日志/geodata/`xray` 专用系统用户、`~/_vless_reality_url_` 以及本脚本写入的 BBR 配置，保留 `curl`/`wget`/`sudo`/`jq` 等基础系统工具，卸载后可直接重新一键部署。)*
 
 # 私货
 对于喜欢V2rayN PAC模式的朋友，欢迎使用支持Reality的 [v2rayN-3.29-VLESS](https://github.com/crazypeace/v2rayN-3.29-VLESS)

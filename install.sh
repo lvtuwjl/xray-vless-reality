@@ -63,6 +63,102 @@ restart_xray() {
     fi
 }
 
+require_root() {
+    if [[ $EUID -ne 0 ]]; then
+        warn "请使用 root 用户或 sudo 运行此脚本! 例如先执行 sudo -i 后再运行."
+        exit 1
+    fi
+}
+
+uninstall_xray() {
+    require_root
+    echo
+    echo -e "$yellow即将彻底卸载 Xray 及本脚本生成的全部配置:$none"
+    echo "  - 停止并移除 xray 服务、二进制程序与 geodata"
+    echo "  - 删除 /usr/local/etc/xray、/var/log/xray、/usr/local/share/xray"
+    echo "  - 删除节点信息文件 (~/_vless_reality_url_)"
+    echo "  - 删除本脚本写入的 BBR 配置 (/etc/sysctl.d/99-bbr.conf、/etc/modules-load.d/bbr.conf)"
+    echo "  - 移除专用系统用户/组 xray (保留 curl/wget/sudo/jq 等基础系统工具)"
+    echo "----------------------------------------------------------------"
+    if [[ "$1" != "-y" && "$1" != "--yes" ]]; then
+        pause
+    fi
+
+    echo
+    echo -e "$yellow正在停止 Xray 服务与进程...$none"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop xray 2>/dev/null || true
+        systemctl disable xray 2>/dev/null || true
+        systemctl stop logrotate@xray.timer 2>/dev/null || true
+        systemctl disable logrotate@xray.timer 2>/dev/null || true
+    elif command -v service >/dev/null 2>&1; then
+        service xray stop 2>/dev/null || true
+    fi
+    pkill -x xray 2>/dev/null || true
+
+    echo -e "$yellow正在调用 Xray 官方卸载脚本 (--purge)...$none"
+    if command -v curl >/dev/null 2>&1; then
+        bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ remove --purge 2>/dev/null || true
+    fi
+
+    echo -e "$yellow正在清理残留文件、日志、节点信息与 BBR 配置...$none"
+    rm -rf \
+        /usr/local/bin/xray \
+        /usr/local/etc/xray \
+        /usr/local/share/xray \
+        /var/log/xray \
+        /run/xray \
+        /etc/systemd/system/xray.service \
+        /etc/systemd/system/xray@.service \
+        /etc/systemd/system/xray.service.d \
+        /etc/systemd/system/xray@.service.d \
+        /etc/logrotate.d/xray \
+        /etc/systemd/system/logrotate@.service \
+        /etc/systemd/system/logrotate@.timer \
+        /etc/sysctl.d/99-bbr.conf \
+        /etc/modules-load.d/bbr.conf \
+        /root/_vless_reality_url_ \
+        ~/_vless_reality_url_
+
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        local sudo_home
+        sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+        if [[ -n "$sudo_home" ]]; then
+            rm -f "${sudo_home}/_vless_reality_url_"
+        fi
+    fi
+
+    # 清理 Xray 专用系统用户与用户组, 避免重装时残留旧用户触发告警
+    if id -u xray >/dev/null 2>&1 && [[ "$(id -u xray)" -ne 0 ]]; then
+        userdel xray 2>/dev/null || true
+    fi
+    if getent group xray >/dev/null 2>&1; then
+        groupdel xray 2>/dev/null || true
+    fi
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl reset-failed 2>/dev/null || true
+    fi
+    sysctl --system >/dev/null 2>&1 || true
+
+    echo
+    echo -e "$green Xray 已彻底卸载清理完成! $none"
+    echo "随时可重新运行一键部署命令进行全新安装 (所有 UUID/密钥/配置都会重新生成):"
+    echo -e "${cyan}bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh)${none}"
+    echo
+    exit 0
+}
+
+# 支持一键卸载: uninstall / remove / --uninstall / -u (可附加 -y 跳过确认)
+case "${1:-}" in
+    uninstall|remove|--uninstall|-u)
+        uninstall_xray "${2:-}"
+        ;;
+esac
+
+require_root
+
 # 确保有 curl 和 wget
 if ! command -v curl >/dev/null 2>&1 || ! command -v wget >/dev/null 2>&1; then
     apt-get update -qq
