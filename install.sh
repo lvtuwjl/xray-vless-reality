@@ -145,7 +145,7 @@ uninstall_xray() {
     echo
     echo -e "$green Xray 已彻底卸载清理完成! $none"
     echo "随时可重新运行一键部署命令进行全新安装 (所有 UUID/密钥/配置都会重新生成):"
-    echo -e "${cyan}bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh)${none}"
+    echo -e "${cyan}bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh)${none}"
     echo
     exit 0
 }
