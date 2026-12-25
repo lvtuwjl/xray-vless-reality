@@ -548,14 +548,32 @@ cat > /usr/local/etc/xray/config.json <<-EOF
 }
 EOF
 
+# 修正配置文件与日志目录属主, 避免以 root 校验配置时生成 root:root 0600 日志文件导致 xray 用户无权启动
+if id xray >/dev/null 2>&1; then
+    chown 0:xray /usr/local/etc/xray/config.json
+    chmod 640 /usr/local/etc/xray/config.json
+    mkdir -p /var/log/xray
+    chown -R xray:xray /var/log/xray
+fi
+
 # 测试配置文件
 echo
 echo -e "$yellow测试 Xray 配置文件$none"
 echo "----------------------------------------------------------------"
 find_xray_bin
-if ! "$XRAY_BIN" run -test -c /usr/local/etc/xray/config.json; then
-    warn "Xray 配置文件校验失败! 请检查 /usr/local/etc/xray/config.json"
-    exit 1
+if id xray >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+    if ! sudo -u xray "$XRAY_BIN" run -test -c /usr/local/etc/xray/config.json; then
+        warn "Xray 配置文件校验失败! 请检查 /usr/local/etc/xray/config.json"
+        exit 1
+    fi
+else
+    if ! "$XRAY_BIN" run -test -c /usr/local/etc/xray/config.json; then
+        warn "Xray 配置文件校验失败! 请检查 /usr/local/etc/xray/config.json"
+        exit 1
+    fi
+fi
+if id xray >/dev/null 2>&1; then
+    chown -R xray:xray /var/log/xray
 fi
 
 # 重启 Xray
@@ -563,6 +581,14 @@ echo
 echo -e "$yellow重启 Xray$none"
 echo "----------------------------------------------------------------"
 restart_xray
+sleep 1
+if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet xray; then
+        warn "Xray 启动失败! 最近日志如下:"
+        journalctl -u xray -n 20 --no-pager || true
+        exit 1
+    fi
+fi
 
 # 指纹FingerPrint
 # fingerprint="random"
