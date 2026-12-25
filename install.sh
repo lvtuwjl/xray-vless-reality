@@ -444,38 +444,21 @@ echo
 echo -e "$yellow 配置 /usr/local/etc/xray/config.json $none"
 echo "----------------------------------------------------------------"
 cat > /usr/local/etc/xray/config.json <<-EOF
-{ // VLESS + Reality
+{
   "log": {
     "access": "/var/log/xray/access.log",
     "error": "/var/log/xray/error.log",
     "loglevel": "warning"
   },
   "inbounds": [
-    // [inbound] 如果你想使用其它翻墙服务端如(HY2或者NaiveProxy)对接v2ray的分流规则, 那么取消下面一段的注释, 并让其它翻墙服务端接到下面这个socks 1080端口
-    // {
-    //   "listen":"127.0.0.1",
-    //   "port":1080,
-    //   "protocol":"socks",
-    //   "sniffing":{
-    //     "enabled":true,
-    //     "destOverride":[
-    //       "http",
-    //       "tls"
-    //     ]
-    //   },
-    //   "settings":{
-    //     "auth":"noauth",
-    //     "udp":false
-    //   }
-    // },
     {
       "listen": "0.0.0.0",
-      "port": ${port},    // ***
+      "port": ${port},
       "protocol": "vless",
       "settings": {
         "clients": [
           {
-            "id": "${uuid}",    // ***
+            "id": "${uuid}",
             "flow": "xtls-rprx-vision"
           }
         ],
@@ -486,11 +469,11 @@ cat > /usr/local/etc/xray/config.json <<-EOF
         "security": "reality",
         "realitySettings": {
           "show": false,
-          "dest": "${domain}:443",    // ***
+          "dest": "${domain}:443",
           "xver": 0,
-          "serverNames": ["${domain}"],    // ***
-          "privateKey": "${private_key}",    // ***私钥
-          "shortIds": ["${shortid}"]    // ***
+          "serverNames": ["${domain}"],
+          "privateKey": "${private_key}",
+          "shortIds": ["${shortid}"]
         }
       },
       "sniffing": {
@@ -505,33 +488,32 @@ cat > /usr/local/etc/xray/config.json <<-EOF
       "protocol": "freedom",
       "tag": "direct"
     },
-// [outbound]
-{
-    "protocol": "freedom",
-    "streamSettings": {
+    {
+      "protocol": "freedom",
+      "streamSettings": {
         "sockopt": {
-            "domainStrategy": "UseIPv4"
+          "domainStrategy": "UseIPv4"
         }
+      },
+      "tag": "force-ipv4"
     },
-    "tag": "force-ipv4"
-},
-{
-    "protocol": "freedom",
-    "streamSettings": {
+    {
+      "protocol": "freedom",
+      "streamSettings": {
         "sockopt": {
-            "domainStrategy": "UseIPv6"
+          "domainStrategy": "UseIPv6"
         }
+      },
+      "tag": "force-ipv6"
     },
-    "tag": "force-ipv6"
-},
-{
-    "protocol": "socks",
-    "settings": {
+    {
+      "protocol": "socks",
+      "settings": {
         "address": "127.0.0.1",
-        "port": 40000 //warp socks5 port
+        "port": 40000
+      },
+      "tag": "socks5-warp"
     },
-    "tag": "socks5-warp"
-},
     {
       "protocol": "freedom",
       "settings": {
@@ -556,22 +538,6 @@ cat > /usr/local/etc/xray/config.json <<-EOF
   "routing": {
     "domainStrategy": "IPIfNonMatch",
     "rules": [
-// [routing-rule]
-//{
-//   "type": "field",
-//   "domain": ["geosite:google", "geosite:openai"],  // ***
-//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp
-//},
-//{
-//   "type": "field",
-//   "domain": ["geosite:cn"],  // ***
-//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // block
-//},
-//{
-//   "type": "field",
-//   "ip": ["geoip:cn"],  // ***
-//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // block
-//},
       {
         "type": "field",
         "ip": ["geoip:private"],
