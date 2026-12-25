@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # 等待1秒, 避免curl下载脚本的打印与脚本本身的显示冲突, 吃掉了提示用户按回车继续的信息
 sleep 1
 
@@ -22,19 +23,62 @@ pause() {
     echo
 }
 
+find_xray_bin() {
+    if command -v xray >/dev/null 2>&1; then
+        XRAY_BIN="$(command -v xray)"
+    elif [[ -x /usr/local/bin/xray ]]; then
+        XRAY_BIN="/usr/local/bin/xray"
+    else
+        XRAY_BIN="xray"
+    fi
+}
+
+# 生成并解析 x25519 公私钥, 兼容新旧版本 Xray 输出格式:
+# 旧版: Private key: xxx / Public key: xxx
+# 新版: PrivateKey: xxx / Password (PublicKey): xxx / Hash32: xxx
+generate_x25519_keys() {
+    local input_key="$1"
+    local output priv pub
+    find_xray_bin
+    if [[ -n "$input_key" ]]; then
+        output=$("$XRAY_BIN" x25519 -i="$input_key" 2>&1)
+    else
+        output=$("$XRAY_BIN" x25519 2>&1)
+    fi
+    priv=$(printf '%s\n' "$output" | awk '/^[[:space:]]*Private[[:space:]]*[Kk]ey:/ {print $NF; exit}')
+    pub=$(printf '%s\n' "$output" | awk '/^[[:space:]]*(Public[[:space:]]*[Kk]ey|Password[[:space:]]*\(PublicKey\)|Password):/ {print $NF; exit}')
+    if [[ -z "$priv" || -z "$pub" ]]; then
+        return 1
+    fi
+    X25519_PRIV="$priv"
+    X25519_PUB="$pub"
+    return 0
+}
+
+restart_xray() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart xray
+    else
+        service xray restart
+    fi
+}
+
 # 确保有 curl 和 wget
-apt-get -y install curl wget -qq
+if ! command -v curl >/dev/null 2>&1 || ! command -v wget >/dev/null 2>&1; then
+    apt-get update -qq
+    apt-get -y install curl wget -qq
+fi
 
 # 说明
 echo
 echo -e "$yellow此脚本仅兼容于Debian 10+系统. 如果你的系统不符合,请Ctrl+C退出脚本$none"
-echo -e "可以去 ${cyan}https://github.com/crazypeace/xray-vless-reality${none} 查看脚本整体思路和关键命令, 以便针对你自己的系统做出调整."
-echo -e "有问题加群 ${cyan}https://t.me/+q5WPfGjtwukyZjhl${none}"
+echo -e "可以去 ${cyan}https://github.com/lvtuwjl/xray-vless-reality${none} 查看脚本整体思路和关键命令, 以便针对你自己的系统做出调整."
+echo -e "上游原仓库: ${cyan}https://github.com/crazypeace/xray-vless-reality${none}"
 echo -e "本脚本支持带参数执行, 省略交互过程, 详见GitHub."
 echo "----------------------------------------------------------------"
 
 # 本机 IP
-InFaces=($(ls /sys/class/net/ | grep -E '^(eth|ens|eno|esp|enp|venet|vif)'))
+InFaces=($(ls /sys/class/net/ | grep -E '^(eth|ens|eno|esp|enp|enX|em|bond|venet|vif)'))
 
 for i in "${InFaces[@]}"; do  # 从网口循环获取IP
     # 增加超时时间, 以免在某些网络环境下请求IPv6等待太久
@@ -49,9 +93,19 @@ for i in "${InFaces[@]}"; do  # 从网口循环获取IP
     fi
 done
 
+# 若按网卡遍历未获取到公网IP, 回退到默认路由探测
+if [[ -z "$IPv4" ]]; then
+    IPv4=$(curl -4s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+fi
+if [[ -z "$IPv6" ]]; then
+    IPv6=$(curl -6s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+fi
+
 # 通过IP, host, 时区, 生成UUID. 重装脚本不改变, 不改变节点信息, 方便个人使用
-uuidSeed=${IPv4}${IPv6}$(cat /proc/sys/kernel/hostname)$(timedatectl | awk '/Time zone/ {print $3}')
-default_uuid=$(curl -sL https://www.uuidtools.com/api/generate/v3/namespace/ns:dns/name/${uuidSeed} | grep -oP '[^-]{8}-[^-]{4}-[^-]{4}-[^-]{4}-[^-]{12}')
+# 将时区中的 "/" 替换为 "_", 避免拼接 URL 路径时出错
+tz=$(timedatectl 2>/dev/null | awk '/Time zone/ {print $3}' | tr '/' '_')
+uuidSeed="${IPv4}${IPv6}$(cat /proc/sys/kernel/hostname 2>/dev/null)${tz}"
+default_uuid=$(curl -sL -m 5 "https://www.uuidtools.com/api/generate/v3/namespace/ns:dns/name/${uuidSeed}" | grep -oP '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' | head -n 1)
 
 # 如果你想使用纯随机的UUID
 # default_uuid=$(cat /proc/sys/kernel/random/uuid)
@@ -188,21 +242,36 @@ bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release
 # 更新 geodata
 bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install-geodata
 
-# 如果脚本带参数执行的, 要在安装了xray之后再生成默认私钥公钥shortID
-if [[ -n $uuid ]]; then
+find_xray_bin
+
+# 如果前面通过外部 API 生成默认 UUID 失败, 安装 Xray 后使用本地 xray uuid 离线兜底
+if [[ -z "$default_uuid" ]]; then
+  default_uuid=$("$XRAY_BIN" uuid -i "${uuidSeed}" 2>/dev/null || cat /proc/sys/kernel/random/uuid)
+fi
+if [[ ( $_use_env_vars -eq 1 || $# -ge 1 ) && -z "$uuid" ]]; then
+  uuid="${default_uuid}"
+fi
+
+# 如果脚本带参数或环境变量执行的, 要在安装了xray之后再生成默认私钥公钥shortID
+if [[ -n "$uuid" ]]; then
   # 私钥种子
   # x25519对私钥有一定要求, 不是任意随机的都满足要求, 所以下面这个字符串只能当作种子看待
-  reality_key_seed=$(echo -n ${uuid} | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
+  reality_key_seed=$(echo -n "${uuid}" | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
 
   # 生成私钥公钥
   # xray x25519 如果接收一个合法的私钥, 会生成对应的公钥. 如果接收一个非法的私钥, 会先"修正"为合法的私钥. 这个"修正"的过程, 会修改其中的一些字节
   # https://github.dev/XTLS/Xray-core/blob/6830089d3c42483512842369c908f9de75da2eaa/main/commands/all/curve25519.go#L36
-  tmp_key=$(echo -n ${reality_key_seed} | xargs xray x25519 -i)
-  private_key=$(echo "$tmp_key" | sed -n '1p' | awk '{print $NF}')
-  public_key=$(echo "$tmp_key" | sed -n '2p' | awk '{print $NF}')
+  if ! generate_x25519_keys "${reality_key_seed}"; then
+    if ! generate_x25519_keys ""; then
+      warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
+      exit 1
+    fi
+  fi
+  private_key="$X25519_PRIV"
+  public_key="$X25519_PUB"
 
   # ShortID
-  shortid=$(echo -n ${uuid} | sha1sum | head -c 16)
+  shortid=$(echo -n "${uuid}" | sha1sum | head -c 16)
 
   echo
   echo "私钥公钥要在安装xray之后才可以生成"
@@ -288,44 +357,66 @@ if [[ -z $uuid ]]; then
     echo -e "请输入 "$yellow"UUID"$none" "
     read -p "$(echo -e "(默认ID: ${cyan}${default_uuid}$none):")" uuid
     [ -z "$uuid" ] && uuid=$default_uuid
-    case $(echo -n $uuid | sed -E 's/[a-z0-9]{8}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{12}//g') in
-    "")
+    if [[ "$uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
         echo
         echo
         echo -e "$yellow UUID = $cyan$uuid$none"
         echo "----------------------------------------------------------------"
         echo
         break
-        ;;
-    *)
+    else
         error
-        ;;
-    esac
+    fi
   done
 fi
 
 # x25519公私钥
-if [[ -z $private_key ]]; then
-  # 私钥种子
-  # x25519对私钥有一定要求, 不是任意随机的都满足要求, 所以下面这个字符串只能当作种子看待
-  reality_key_seed=$(echo -n ${uuid} | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
+if [[ -z $private_key || -z $public_key ]]; then
+  if [[ -n $private_key && -z $public_key ]]; then
+    # 已有私钥但缺少公钥时, 直接从私钥推导公钥
+    if generate_x25519_keys "${private_key}"; then
+      private_key="$X25519_PRIV"
+      public_key="$X25519_PUB"
+    else
+      warn "根据已有私钥推导公钥失败, 将重新生成 x25519 公私钥"
+      private_key=""
+    fi
+  fi
 
-  # 生成私钥公钥
-  # xray x25519 如果接收一个合法的私钥, 会生成对应的公钥. 如果接收一个非法的私钥, 会先"修正"为合法的私钥. 这个"修正"的过程, 会修改其中的一些字节
-  # https://github.dev/XTLS/Xray-core/blob/6830089d3c42483512842369c908f9de75da2eaa/main/commands/all/curve25519.go#L36
-  tmp_key=$(echo -n ${reality_key_seed} | xargs xray x25519 -i)
-  default_private_key=$(echo "$tmp_key" | sed -n '1p' | awk '{print $NF}')
-  default_public_key=$(echo "$tmp_key" | sed -n '2p' | awk '{print $NF}')
+  if [[ -z $private_key || -z $public_key ]]; then
+    # 私钥种子
+    # x25519对私钥有一定要求, 不是任意随机的都满足要求, 所以下面这个字符串只能当作种子看待
+    reality_key_seed=$(echo -n "${uuid}" | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
 
-  echo -e "请输入 "$yellow"x25519 Private Key"$none" x25519私钥 :"
-  read -p "$(echo -e "(默认私钥 Private Key: ${cyan}${default_private_key}$none):")" private_key
-  if [[ -z "$private_key" ]]; then
-    private_key=$default_private_key
-    public_key=$default_public_key
-  else
-    tmp_key=$(echo -n ${private_key} | xargs xray x25519 -i)
-    private_key=$(echo "$tmp_key" | sed -n '1p' | awk '{print $NF}')
-    public_key=$(echo "$tmp_key" | sed -n '2p' | awk '{print $NF}')
+    # 生成私钥公钥
+    # xray x25519 如果接收一个合法的私钥, 会生成对应的公钥. 如果接收一个非法的私钥, 会先"修正"为合法的私钥. 这个"修正"的过程, 会修改其中的一些字节
+    # https://github.dev/XTLS/Xray-core/blob/6830089d3c42483512842369c908f9de75da2eaa/main/commands/all/curve25519.go#L36
+    if ! generate_x25519_keys "${reality_key_seed}"; then
+      if ! generate_x25519_keys ""; then
+        warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
+        exit 1
+      fi
+    fi
+    default_private_key="$X25519_PRIV"
+    default_public_key="$X25519_PUB"
+
+    while :; do
+      echo -e "请输入 "$yellow"x25519 Private Key"$none" x25519私钥 :"
+      read -p "$(echo -e "(默认私钥 Private Key: ${cyan}${default_private_key}$none):")" private_key
+      if [[ -z "$private_key" ]]; then
+        private_key=$default_private_key
+        public_key=$default_public_key
+        break
+      else
+        if generate_x25519_keys "${private_key}"; then
+          private_key="$X25519_PRIV"
+          public_key="$X25519_PUB"
+          break
+        else
+          error
+        fi
+      fi
+    done
   fi
 
   echo
@@ -444,30 +535,39 @@ cat > /usr/local/etc/xray/config.json <<-EOF
 // [outbound]
 {
     "protocol": "freedom",
-    "settings": {
-        "domainStrategy": "UseIPv4"
+    "streamSettings": {
+        "sockopt": {
+            "domainStrategy": "UseIPv4"
+        }
     },
     "tag": "force-ipv4"
 },
 {
     "protocol": "freedom",
-    "settings": {
-        "domainStrategy": "UseIPv6"
+    "streamSettings": {
+        "sockopt": {
+            "domainStrategy": "UseIPv6"
+        }
     },
     "tag": "force-ipv6"
 },
 {
     "protocol": "socks",
     "settings": {
-        "servers": [{
-            "address": "127.0.0.1",
-            "port": 40000 //warp socks5 port
-        }]
-     },
+        "address": "127.0.0.1",
+        "port": 40000 //warp socks5 port
+    },
     "tag": "socks5-warp"
 },
     {
-      "protocol": "blackhole",
+      "protocol": "freedom",
+      "settings": {
+        "firewall": [
+          {
+            "action": "block"
+          }
+        ]
+      },
       "tag": "block"
     }
   ],
@@ -492,12 +592,12 @@ cat > /usr/local/etc/xray/config.json <<-EOF
 //{
 //   "type": "field",
 //   "domain": ["geosite:cn"],  // ***
-//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // blocked
+//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // block
 //},
 //{
 //   "type": "field",
 //   "ip": ["geoip:cn"],  // ***
-//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // blocked
+//   "outboundTag": "force-ipv6"  // force-ipv6 // force-ipv4 // socks5-warp // block
 //},
       {
         "type": "field",
@@ -509,11 +609,21 @@ cat > /usr/local/etc/xray/config.json <<-EOF
 }
 EOF
 
+# 测试配置文件
+echo
+echo -e "$yellow测试 Xray 配置文件$none"
+echo "----------------------------------------------------------------"
+find_xray_bin
+if ! "$XRAY_BIN" run -test -c /usr/local/etc/xray/config.json; then
+    warn "Xray 配置文件校验失败! 请检查 /usr/local/etc/xray/config.json"
+    exit 1
+fi
+
 # 重启 Xray
 echo
 echo -e "$yellow重启 Xray$none"
 echo "----------------------------------------------------------------"
-service xray restart
+restart_xray
 
 # 指纹FingerPrint
 # fingerprint="random"
@@ -543,22 +653,22 @@ echo "---------- VLESS Reality URL ----------"
 if [[ $netstack == "6" ]]; then
   ip=[$ip]
 fi
-vless_reality_url="vless://${uuid}@${ip}:${port}?flow=xtls-rprx-vision&encryption=none&type=tcp&security=reality&sni=${domain}&fp=${fingerprint}&pbk=${public_key}&sid=${shortid}&spx=${spiderx}&#VLESS_R_${ip}"
+vless_reality_url="vless://${uuid}@${ip}:${port}?flow=xtls-rprx-vision&encryption=none&type=tcp&security=reality&sni=${domain}&fp=${fingerprint}&pbk=${public_key}&sid=${shortid}&spx=${spiderx}#VLESS_R_${ip}"
 echo -e "${cyan}${vless_reality_url}${none}"
 echo
 sleep 3
 echo "以下两个二维码完全一样的内容"
-qrencode -t UTF8 $vless_reality_url
-qrencode -t ANSI $vless_reality_url
+qrencode -t UTF8 "$vless_reality_url"
+qrencode -t ANSI "$vless_reality_url"
 echo
 echo "---------- END -------------"
 echo "以上节点信息保存在 ~/_vless_reality_url_ 中"
 
 # 节点信息保存到文件中
-echo $vless_reality_url > ~/_vless_reality_url_
+echo "$vless_reality_url" > ~/_vless_reality_url_
 echo "以下两个二维码完全一样的内容" >> ~/_vless_reality_url_
-qrencode -t UTF8 $vless_reality_url >> ~/_vless_reality_url_
-qrencode -t ANSI $vless_reality_url >> ~/_vless_reality_url_
+qrencode -t UTF8 "$vless_reality_url" >> ~/_vless_reality_url_
+qrencode -t ANSI "$vless_reality_url" >> ~/_vless_reality_url_
 
 # 如果是 IPv6 小鸡，用 WARP 创建 IPv4 出站
 if [[ $netstack == "6" ]]; then
@@ -576,7 +686,7 @@ if [[ $netstack == "6" ]]; then
     echo
     echo -e "$yellow重启 Xray$none"
     echo "----------------------------------------------------------------"
-    service xray restart
+    restart_xray
 
 # 如果是 IPv4 小鸡，用 WARP 创建 IPv6 出站
 elif  [[ $netstack == "4" ]]; then
@@ -597,7 +707,7 @@ elif  [[ $netstack == "4" ]]; then
     echo
     echo -e "$yellow重启 Xray$none"
     echo "----------------------------------------------------------------"
-    service xray restart
+    restart_xray
 
 fi
 

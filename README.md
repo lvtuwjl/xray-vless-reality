@@ -14,8 +14,9 @@ apt update
 apt install -y curl
 ```
 ```
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh)
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh)
 ```
+> Fork 自 [crazypeace/xray-vless-reality](https://github.com/crazypeace/xray-vless-reality)，已适配最新 Xray-core v26.x 配置格式并修复 `PublicKey` 获取问题。
 
 脚本中很大部分都是在校验用户的输入。其实照着下面的步骤自己配置就行了。
 
@@ -165,7 +166,7 @@ bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release
 
 # 脚本支持带参数运行
 ```
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh) <netstack> [port] [domain] [UUID]
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) <netstack> [port] [domain] [UUID]
 ```
 
 其中, 
@@ -180,10 +181,10 @@ bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install
 
 例如,
 ```
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh) 6
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh) 6 443
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com
-bash <(curl -L https://github.com/crazypeace/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com 1b0b723f-0544-4f9c-8df8-2b8975c5e47a
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com
+bash <(curl -L https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com 1b0b723f-0544-4f9c-8df8-2b8975c5e47a
 ```
 
 # 脚本支持用环境变量设置参数
