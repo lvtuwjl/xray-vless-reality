@@ -101,14 +101,8 @@ if [[ -z "$IPv6" ]]; then
     IPv6=$(curl -6s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
 fi
 
-# 通过IP, host, 时区, 生成UUID. 重装脚本不改变, 不改变节点信息, 方便个人使用
-# 将时区中的 "/" 替换为 "_", 避免拼接 URL 路径时出错
-tz=$(timedatectl 2>/dev/null | awk '/Time zone/ {print $3}' | tr '/' '_')
-uuidSeed="${IPv4}${IPv6}$(cat /proc/sys/kernel/hostname 2>/dev/null)${tz}"
-default_uuid=$(curl -sL -m 5 "https://www.uuidtools.com/api/generate/v3/namespace/ns:dns/name/${uuidSeed}" | grep -oP '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}' | head -n 1)
-
-# 如果你想使用纯随机的UUID
-# default_uuid=$(cat /proc/sys/kernel/random/uuid)
+# 使用本地内核密码学真随机生成 UUID (不向第三方服务发送本机信息)
+default_uuid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || true)
 
 # ----------------------------------------------------------------
 # 检测是否定义了任意一个环境变量
@@ -244,34 +238,26 @@ bash -c "$(curl -L https://github.com/XTLS/Xray-install/raw/main/install-release
 
 find_xray_bin
 
-# 如果前面通过外部 API 生成默认 UUID 失败, 安装 Xray 后使用本地 xray uuid 离线兜底
+# 如果前面内核未生成默认 UUID, 使用本地 xray uuid 真随机生成
 if [[ -z "$default_uuid" ]]; then
-  default_uuid=$("$XRAY_BIN" uuid -i "${uuidSeed}" 2>/dev/null || cat /proc/sys/kernel/random/uuid)
+  default_uuid=$("$XRAY_BIN" uuid)
 fi
 if [[ ( $_use_env_vars -eq 1 || $# -ge 1 ) && -z "$uuid" ]]; then
   uuid="${default_uuid}"
 fi
 
-# 如果脚本带参数或环境变量执行的, 要在安装了xray之后再生成默认私钥公钥shortID
+# 如果脚本带参数或环境变量执行的, 要在安装了xray之后再生成随机私钥公钥与ShortID
 if [[ -n "$uuid" ]]; then
-  # 私钥种子
-  # x25519对私钥有一定要求, 不是任意随机的都满足要求, 所以下面这个字符串只能当作种子看待
-  reality_key_seed=$(echo -n "${uuid}" | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
-
-  # 生成私钥公钥
-  # xray x25519 如果接收一个合法的私钥, 会生成对应的公钥. 如果接收一个非法的私钥, 会先"修正"为合法的私钥. 这个"修正"的过程, 会修改其中的一些字节
-  # https://github.dev/XTLS/Xray-core/blob/6830089d3c42483512842369c908f9de75da2eaa/main/commands/all/curve25519.go#L36
-  if ! generate_x25519_keys "${reality_key_seed}"; then
-    if ! generate_x25519_keys ""; then
-      warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
-      exit 1
-    fi
+  # 使用 Xray 内置加密随机数直接生成 x25519 公私钥
+  if ! generate_x25519_keys ""; then
+    warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
+    exit 1
   fi
   private_key="$X25519_PRIV"
   public_key="$X25519_PUB"
 
-  # ShortID
-  shortid=$(echo -n "${uuid}" | sha1sum | head -c 16)
+  # 使用本地 /dev/urandom 生成 16 位十六进制随机 ShortID
+  shortid=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
 
   echo
   echo "私钥公钥要在安装xray之后才可以生成"
@@ -384,18 +370,10 @@ if [[ -z $private_key || -z $public_key ]]; then
   fi
 
   if [[ -z $private_key || -z $public_key ]]; then
-    # 私钥种子
-    # x25519对私钥有一定要求, 不是任意随机的都满足要求, 所以下面这个字符串只能当作种子看待
-    reality_key_seed=$(echo -n "${uuid}" | md5sum | head -c 32 | base64 -w 0 | tr '+/' '-_' | tr -d '=')
-
-    # 生成私钥公钥
-    # xray x25519 如果接收一个合法的私钥, 会生成对应的公钥. 如果接收一个非法的私钥, 会先"修正"为合法的私钥. 这个"修正"的过程, 会修改其中的一些字节
-    # https://github.dev/XTLS/Xray-core/blob/6830089d3c42483512842369c908f9de75da2eaa/main/commands/all/curve25519.go#L36
-    if ! generate_x25519_keys "${reality_key_seed}"; then
-      if ! generate_x25519_keys ""; then
-        warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
-        exit 1
-      fi
+    # 使用 Xray 内置加密随机数直接生成默认 x25519 公私钥
+    if ! generate_x25519_keys ""; then
+      warn "生成 x25519 公私钥失败! 请检查 Xray 是否正确安装."
+      exit 1
     fi
     default_private_key="$X25519_PRIV"
     default_public_key="$X25519_PUB"
@@ -429,20 +407,15 @@ fi
 
 # ShortID
 if [[ -z $shortid ]]; then
-  default_shortid=$(echo -n ${uuid} | sha1sum | head -c 16)
+  default_shortid=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
   while :; do
     echo -e "请输入 "$yellow"ShortID"$none" :"
     read -p "$(echo -e "(默认ShortID: ${cyan}${default_shortid}$none):")" shortid
     [ -z "$shortid" ] && shortid=$default_shortid
-    if [[ ${#shortid} -gt 16 ]]; then
-      error
-      continue
-    elif [[ $(( ${#shortid} % 2 )) -ne 0 ]]; then
-      # 字符串包含奇数个字符
+    if [[ ! "$shortid" =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; then
       error
       continue
     else
-      # 字符串包含偶数个字符
       echo
       echo
       echo -e "$yellow ShortID = ${cyan}${shortid}$none"
@@ -664,11 +637,15 @@ echo
 echo "---------- END -------------"
 echo "以上节点信息保存在 ~/_vless_reality_url_ 中"
 
-# 节点信息保存到文件中
-echo "$vless_reality_url" > ~/_vless_reality_url_
-echo "以下两个二维码完全一样的内容" >> ~/_vless_reality_url_
-qrencode -t UTF8 "$vless_reality_url" >> ~/_vless_reality_url_
-qrencode -t ANSI "$vless_reality_url" >> ~/_vless_reality_url_
+# 节点信息保存到文件中 (仅当前用户可读)
+(
+    umask 077
+    echo "$vless_reality_url" > ~/_vless_reality_url_
+    chmod 600 ~/_vless_reality_url_
+    echo "以下两个二维码完全一样的内容" >> ~/_vless_reality_url_
+    qrencode -t UTF8 "$vless_reality_url" >> ~/_vless_reality_url_
+    qrencode -t ANSI "$vless_reality_url" >> ~/_vless_reality_url_
+)
 
 # 如果是 IPv6 小鸡，用 WARP 创建 IPv4 出站
 if [[ $netstack == "6" ]]; then
