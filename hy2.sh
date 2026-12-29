@@ -49,19 +49,28 @@ generate_password() {
     fi
 }
 
-# 校验单端口 (1-65535) 或端口跳跃范围 (start-end, 如 20000-50000)
+# 校验单端口 (443)、端口范围 (30000-40000) 或逗号组合多端口 (443,30000-40000)
 validate_port_spec() {
     local spec="$1"
-    if [[ "$spec" =~ ^[0-9]+$ ]]; then
-        (( spec >= 1 && spec <= 65535 )) && return 0
-        return 1
-    elif [[ "$spec" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-        local start="${BASH_REMATCH[1]}"
-        local end="${BASH_REMATCH[2]}"
-        (( start >= 1 && end <= 65535 && start < end )) && return 0
-        return 1
-    fi
-    return 1
+    [[ -n "$spec" ]] || return 1
+    # 拒绝首尾逗号或连续逗号
+    [[ "$spec" == ,* || "$spec" == *, || "$spec" == *,,* ]] && return 1
+    local IFS=','
+    local -a parts
+    local part start end
+    read -ra parts <<< "$spec"
+    for part in "${parts[@]}"; do
+        if [[ "$part" =~ ^[0-9]+$ ]]; then
+            (( part >= 1 && part <= 65535 )) || return 1
+        elif [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            start="${BASH_REMATCH[1]}"
+            end="${BASH_REMATCH[2]}"
+            (( start >= 1 && end <= 65535 && start < end )) || return 1
+        else
+            return 1
+        fi
+    done
+    return 0
 }
 
 # 若本机已安装 Xray REALITY, 尝试读取其当前 SNI 作为默认伪装目标; 否则默认 rust-lang.org
@@ -322,8 +331,9 @@ if [[ $# -ge 1 ]]; then
     esac
 
     port_spec="${2:-443}"
+    port_spec="${port_spec#:}"
     if ! validate_port_spec "$port_spec"; then
-        warn "端口参数无效: ${port_spec} (应为 1-65535 或如 20000-50000)"
+        warn "端口参数无效: ${port_spec} (支持单端口如 443, 范围如 30000-40000, 或组合如 443,30000-40000)"
         exit 1
     fi
 
@@ -362,11 +372,12 @@ else
         warn "没有获取到公共IP"
     fi
 
-    # UDP 端口 (支持单端口如 443, 或原生端口跳跃范围如 20000-50000)
+    # UDP 端口 (支持单端口如 443, 端口范围如 30000-40000, 或组合如 443,30000-40000)
     while :; do
-        echo -e "请输入监听的 ${yellow}UDP 端口${none} (支持单端口如 ${cyan}443${none}, 或端口跳跃范围如 ${cyan}20000-50000${none})"
+        echo -e "请输入监听的 ${yellow}UDP 端口${none} (支持 ${cyan}443${none}、${cyan}30000-40000${none} 或组合 ${cyan}443,30000-40000${none})"
         read -p "$(echo -e "(默认 Default ${cyan}443${none}, 与 Xray TCP 443 不冲突): ")" port_spec
         [[ -z "$port_spec" ]] && port_spec="443"
+        port_spec="${port_spec#:}"
         if validate_port_spec "$port_spec"; then
             echo -e "$yellow UDP 端口 = ${cyan}${port_spec}${none}"
             echo "----------------------------------------------------------------"
@@ -418,8 +429,8 @@ echo -e "$yellow正在通过官方脚本安装最新 Hysteria 2...$none"
 echo "----------------------------------------------------------------"
 bash <(curl -fsSL https://get.hy2.sh/)
 
-# 确保端口跳跃模式下系统有 nftables 或 iptables (如用户指定了端口范围)
-if [[ "$port_spec" == *-* ]]; then
+# 确保端口跳跃/多端口模式下系统有 nftables 或 iptables
+if [[ "$port_spec" == *-* || "$port_spec" == *,* ]]; then
     if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
         apt-get update -qq
         apt-get install -y nftables -qq
