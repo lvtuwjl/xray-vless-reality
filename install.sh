@@ -150,8 +150,9 @@ uninstall_xray() {
     exit 0
 }
 
-# 干净的默认 SNI 候选池 (避开 Xray 警告的 microsoft/apple/icloud/.cn/.ru/.ir)
+# 干净的默认 SNI 候选池 (52 个, 覆盖欧美/亚太日韩/开源/消费品牌, 避开 Xray 警告的 microsoft/apple/icloud/.cn/.ru/.ir)
 SNI_CANDIDATES=(
+    # 科技 / 硬件 / 芯片
     "www.amazon.com"
     "aws.amazon.com"
     "www.oracle.com"
@@ -159,14 +160,54 @@ SNI_CANDIDATES=(
     "www.nvidia.com"
     "www.intel.com"
     "www.amd.com"
-    "www.mozilla.org"
     "www.dell.com"
-    "www.sony.com"
-    "www.samsung.com"
-    "www.yahoo.com"
+    "www.hp.com"
+    "www.ibm.com"
+    "www.qualcomm.com"
+    "www.broadcom.com"
+    "www.arm.com"
     "www.logitech.com"
     "www.asus.com"
-    "www.hp.com"
+    "www.acer.com"
+    "www.lenovo.com"
+    # 日韩 / 亚太常见大站 (亚太/新加坡/日本/香港 VPS 通常延迟很低)
+    "www.sony.com"
+    "www.sony.jp"
+    "www.samsung.com"
+    "www.nintendo.com"
+    "www.canon.com"
+    "www.nikon.com"
+    "www.panasonic.com"
+    "www.toyota.com"
+    "www.honda.com"
+    "www.rakuten.co.jp"
+    "www.yahoo.co.jp"
+    "www.ntt.com"
+    "www.fujitsu.com"
+    # 欧洲 / 工业 / 消费品牌 (相对冷门、不易撞车)
+    "www.siemens.com"
+    "www.bosch.com"
+    "www.philips.com"
+    "www.bmw.com"
+    "www.volkswagen.com"
+    "www.ikea.com"
+    "www.adidas.com"
+    "www.nike.com"
+    # 开源 / 开发 / 国际服务
+    "www.mozilla.org"
+    "www.debian.org"
+    "www.ubuntu.com"
+    "www.python.org"
+    "www.rust-lang.org"
+    "www.wikipedia.org"
+    "www.yahoo.com"
+    "www.adobe.com"
+    "www.salesforce.com"
+    "www.sap.com"
+    "www.stripe.com"
+    "www.paypal.com"
+    "www.spotify.com"
+    "www.ebay.com"
 )
 
 normalize_sni_domain() {
@@ -211,21 +252,23 @@ probe_sni_domain() {
     return 0
 }
 
-# 并行探测候选池, 按 TLS 1.3 + H2 握手延迟排序并从最快的前 3 个中随机优选一个
+# 限并发探测候选池, 按 TLS 1.3 + H2 握手延迟排序并严格优选延迟最低的第 1 名
 # 结果保存在全局变量 SELECTED_SNI 和 SELECTED_SNI_MS 中
 select_best_sni() {
     local exclude_domain="${1,,}"
-    local tmpdir idx d ms line pick_count pick_idx
+    local tmpdir idx d ms line max_jobs=15
     local -a sorted_lines=()
-    local -a top_candidates=()
 
     SELECTED_SNI=""
     SELECTED_SNI_MS=""
 
-    echo -e "$yellow正在从当前 VPS 自动测速优选最合适的 SNI 域名 (TLS 1.3 + HTTP/2)...$none"
+    echo -e "$yellow正在从 ${#SNI_CANDIDATES[@]} 个候选域名中并发测速优选最佳 SNI (TLS 1.3 + HTTP/2)...$none"
     tmpdir=$(mktemp -d)
     idx=0
     for d in "${SNI_CANDIDATES[@]}"; do
+        while [[ $(jobs -rp | wc -l) -ge $max_jobs ]]; do
+            sleep 0.1
+        done
         (
             if ms=$(probe_sni_domain "$d"); then
                 printf '%06d %s\n' "$ms" "$d" > "${tmpdir}/${idx}"
@@ -247,36 +290,30 @@ select_best_sni() {
         return 0
     fi
 
-    echo -e "${green}自动探测完成, 当前 VPS 延迟最低的前 3 个可用 SNI:${none}"
+    echo -e "${green}自动探测完成 (${#sorted_lines[@]}/${#SNI_CANDIDATES[@]} 个通过 TLS 1.3 + H2 校验), 延迟最低的前 5 个可用 SNI:${none}"
     local rank=1
     for line in "${sorted_lines[@]}"; do
         ms=$((10#${line%% *}))
         d="${line#* }"
-        if [[ $rank -le 3 ]]; then
+        if [[ $rank -le 5 ]]; then
             echo -e "  ${rank}. ${cyan}${d}${none} (${ms}ms)"
         fi
-        if [[ -n "$exclude_domain" && "${d,,}" == "$exclude_domain" ]]; then
-            rank=$((rank + 1))
-            continue
-        fi
-        if [[ ${#top_candidates[@]} -lt 3 ]]; then
-            top_candidates+=("${ms}|${d}")
+        if [[ -z "$SELECTED_SNI" ]]; then
+            if [[ -z "$exclude_domain" || "${d,,}" != "$exclude_domain" ]]; then
+                SELECTED_SNI="$d"
+                SELECTED_SNI_MS="$ms"
+            fi
         fi
         rank=$((rank + 1))
     done
 
-    if [[ ${#top_candidates[@]} -eq 0 ]]; then
+    if [[ -z "$SELECTED_SNI" ]]; then
         line="${sorted_lines[0]}"
-        ms=$((10#${line%% *}))
-        d="${line#* }"
-        top_candidates+=("${ms}|${d}")
+        SELECTED_SNI_MS=$((10#${line%% *}))
+        SELECTED_SNI="${line#* }"
     fi
 
-    pick_count=${#top_candidates[@]}
-    pick_idx=$((RANDOM % pick_count))
-    SELECTED_SNI_MS="${top_candidates[$pick_idx]%%|*}"
-    SELECTED_SNI="${top_candidates[$pick_idx]#*|}"
-    echo -e "${yellow}已自动优选 SNI: ${cyan}${SELECTED_SNI}${none} (${SELECTED_SNI_MS}ms)"
+    echo -e "${yellow}已自动优选延迟最低 SNI: ${cyan}${SELECTED_SNI}${none} (${SELECTED_SNI_MS}ms)"
     return 0
 }
 
