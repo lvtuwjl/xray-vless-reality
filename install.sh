@@ -118,13 +118,15 @@ uninstall_xray() {
         /etc/sysctl.d/99-bbr.conf \
         /etc/modules-load.d/bbr.conf \
         /root/_vless_reality_url_ \
-        ~/_vless_reality_url_
+        ~/_vless_reality_url_ \
+        /root/_ss_url_ \
+        ~/_ss_url_
 
     if [[ -n "${SUDO_USER:-}" ]]; then
         local sudo_home
         sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
         if [[ -n "$sudo_home" ]]; then
-            rm -f "${sudo_home}/_vless_reality_url_"
+            rm -f "${sudo_home}/_vless_reality_url_" "${sudo_home}/_ss_url_"
         fi
     fi
 
@@ -495,13 +497,303 @@ change_sni() {
     exit 0
 }
 
-# 支持子命令: 一键卸载 (uninstall) / 一键更换 SNI (sni)
+generate_ss_password() {
+    local method="$1"
+    case "$method" in
+        2022-blake3-aes-128-gcm)
+            openssl rand -base64 16 | tr -d '\n'
+            ;;
+        2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305)
+            openssl rand -base64 32 | tr -d '\n'
+            ;;
+        *)
+            if command -v openssl >/dev/null 2>&1; then
+                openssl rand -base64 18 | tr '+/=' 'AbC' | tr -d '\n'
+            else
+                od -An -tx1 -N12 /dev/urandom | tr -d ' \n'
+            fi
+            ;;
+    esac
+}
+
+build_ss_url() {
+    local method="$1"
+    local password="$2"
+    local host_part="$3"
+    local port="$4"
+    local userinfo
+    userinfo=$(printf '%s:%s' "$method" "$password" | base64 -w 0 | tr '+/' '-_' | tr -d '=')
+    printf 'ss://%s@%s:%s#SS_%s' "$userinfo" "$host_part" "$port" "$host_part"
+}
+
+# 一键向现有 Xray 配置添加或更新 Shadowsocks 入站 (适合作为链式代理落地节点)
+# 用法: install.sh ss [port=28443] [method=aes-256-gcm] [password=自动随机]
+add_ss_inbound() {
+    require_root
+    local ss_port="${1:-28443}"
+    local ss_method="${2:-aes-256-gcm}"
+    local ss_password="${3:-}"
+    local config_file="/usr/local/etc/xray/config.json"
+    local backup_file="/usr/local/etc/xray/config.json.bak"
+
+    if [[ ! -f "$config_file" ]]; then
+        warn "未找到 ${config_file}, 请先部署 Xray 再添加 Shadowsocks 入站."
+        exit 1
+    fi
+
+    if ! [[ "$ss_port" =~ ^[0-9]+$ ]] || (( ss_port < 1 || ss_port > 65535 )); then
+        warn "端口无效: ${ss_port} (有效范围 1-65535)"
+        exit 1
+    fi
+
+    case "$ss_method" in
+        aes-256-gcm|aes-128-gcm|chacha20-ietf-poly1305|2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305)
+            ;;
+        *)
+            warn "不支持的加密方式: ${ss_method} (支持: aes-256-gcm / aes-128-gcm / chacha20-ietf-poly1305 / 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm)"
+            exit 1
+            ;;
+    esac
+
+    if ! command -v jq >/dev/null 2>&1 || ! command -v openssl >/dev/null 2>&1 || ! command -v qrencode >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y curl jq openssl qrencode -qq
+    fi
+
+    local clean_src
+    clean_src=$(mktemp)
+    if jq empty "$config_file" >/dev/null 2>&1; then
+        cp "$config_file" "$clean_src"
+    else
+        echo -e "$yellow检测到 ${config_file} 包含 JSONC 注释, 正在自动兼容解析并转为标准 JSON...$none"
+        strip_jsonc_comments "$config_file" > "$clean_src"
+        if ! jq empty "$clean_src" >/dev/null 2>&1; then
+            rm -f "$clean_src"
+            warn "无法解析 ${config_file}, 请检查 JSON 格式是否损坏."
+            exit 1
+        fi
+    fi
+
+    # 检查端口是否与现有的非 Shadowsocks 入站冲突 (例如 VLESS REALITY 443)
+    local conflict_proto
+    conflict_proto=$(jq -r --argjson p "$ss_port" \
+        '[.inbounds[] | select(.protocol != "shadowsocks" and .tag != "ss-in" and .port == $p)][0].protocol // empty' \
+        "$clean_src" 2>/dev/null || true)
+    if [[ -n "$conflict_proto" ]]; then
+        rm -f "$clean_src"
+        warn "端口 ${ss_port} 已被现有 ${conflict_proto} 入站占用, 请换一个端口!"
+        exit 1
+    fi
+
+    if [[ -z "$ss_password" ]]; then
+        ss_password=$(generate_ss_password "$ss_method")
+    fi
+
+    cp -a "$config_file" "$backup_file"
+    local tmp_cfg
+    tmp_cfg=$(mktemp)
+    if ! jq --argjson port "$ss_port" --arg method "$ss_method" --arg password "$ss_password" '
+        .inbounds = (
+            [(.inbounds // [])[] | select(.protocol != "shadowsocks" and .tag != "ss-in")]
+            + [{
+                "tag": "ss-in",
+                "listen": "0.0.0.0",
+                "port": $port,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": $method,
+                    "password": $password,
+                    "network": "tcp,udp"
+                },
+                "sniffing": {
+                    "enabled": true,
+                    "destOverride": ["http", "tls", "quic"],
+                    "routeOnly": true
+                }
+            }]
+        )
+    ' "$clean_src" > "$tmp_cfg"; then
+        rm -f "$tmp_cfg" "$clean_src"
+        warn "更新 ${config_file} 失败, 未做修改."
+        exit 1
+    fi
+    rm -f "$clean_src"
+    mv "$tmp_cfg" "$config_file"
+
+    if id xray >/dev/null 2>&1; then
+        chown 0:xray "$config_file"
+        chmod 640 "$config_file"
+        mkdir -p /var/log/xray
+        chown -R xray:xray /var/log/xray
+    fi
+
+    find_xray_bin
+    local test_ok=0
+    if id xray >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+        sudo -u xray "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    else
+        "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    fi
+    if id xray >/dev/null 2>&1; then
+        chown -R xray:xray /var/log/xray
+    fi
+
+    if [[ $test_ok -ne 1 ]]; then
+        warn "新配置校验失败, 正在自动回滚旧配置..."
+        mv "$backup_file" "$config_file"
+        exit 1
+    fi
+
+    restart_xray
+    sleep 1
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet xray; then
+        warn "重启 Xray 失败, 正在自动回滚旧配置..."
+        mv "$backup_file" "$config_file"
+        restart_xray
+        exit 1
+    fi
+    rm -f "$backup_file"
+
+    # 获取公网 IP (优先沿用 ~/_vless_reality_url_ 中的主机地址)
+    local ip host_part ss_url
+    if [[ -f ~/_vless_reality_url_ ]]; then
+        local old_url
+        old_url=$(head -n 1 ~/_vless_reality_url_)
+        host_part=$(printf '%s' "$old_url" | sed -nE 's#^vless://[^@]+@(\[[^]]+\]|[^:/?]+):[0-9]+.*#\1#p')
+    fi
+    if [[ -z "$host_part" ]]; then
+        ip=$(curl -4s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+        if [[ -z "$ip" ]]; then
+            ip=$(curl -6s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+            [[ -n "$ip" ]] && host_part="[${ip}]"
+        else
+            host_part="$ip"
+        fi
+    fi
+
+    ss_url=$(build_ss_url "$ss_method" "$ss_password" "$host_part" "$ss_port")
+
+    echo
+    echo "---------- Shadowsocks (SS) 落地配置信息 ----------"
+    echo -e "$green ---提示: SS 入站已添加并生效 (现有 VLESS REALITY 未受影响)--- $none"
+    echo -e "$yellow 地址 (Address)  = ${cyan}${host_part}${none}"
+    echo -e "$yellow 端口 (Port)     = ${cyan}${ss_port}${none} (TCP + UDP)"
+    echo -e "$yellow 加密 (Method)   = ${cyan}${ss_method}${none}"
+    echo -e "$yellow 密码 (Password) = ${cyan}${ss_password}${none}"
+    echo -e "$yellow 防火墙提醒      = ${magenta}请在云安全组放行 TCP+UDP ${ss_port} (做链式落地时, 源 IP 仅放行中转机IP/32 更安全!)${none}"
+    echo
+    echo "---------- Shadowsocks URL ----------"
+    echo -e "${cyan}${ss_url}${none}"
+    echo
+    sleep 1
+    echo "以下两个二维码完全一样的内容"
+    qrencode -t UTF8 "$ss_url"
+    qrencode -t ANSI "$ss_url"
+    echo
+    echo "---------- END -------------"
+    echo "以上 SS 节点信息已保存到 ~/_ss_url_ (仅当前用户可读)"
+
+    (
+        umask 077
+        echo "$ss_url" > ~/_ss_url_
+        chmod 600 ~/_ss_url_
+        echo "以下两个二维码完全一样的内容" >> ~/_ss_url_
+        qrencode -t UTF8 "$ss_url" >> ~/_ss_url_
+        qrencode -t ANSI "$ss_url" >> ~/_ss_url_
+    )
+    exit 0
+}
+
+# 一键单独移除 Shadowsocks 入站 (保留现有 VLESS REALITY)
+remove_ss_inbound() {
+    require_root
+    local config_file="/usr/local/etc/xray/config.json"
+    local backup_file="/usr/local/etc/xray/config.json.bak"
+
+    if [[ ! -f "$config_file" ]]; then
+        warn "未找到 ${config_file}."
+        exit 1
+    fi
+    if ! command -v jq >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y jq -qq
+    fi
+
+    local clean_src
+    clean_src=$(mktemp)
+    if jq empty "$config_file" >/dev/null 2>&1; then
+        cp "$config_file" "$clean_src"
+    else
+        strip_jsonc_comments "$config_file" > "$clean_src"
+        if ! jq empty "$clean_src" >/dev/null 2>&1; then
+            rm -f "$clean_src"
+            warn "无法解析 ${config_file}, 请检查 JSON 格式."
+            exit 1
+        fi
+    fi
+
+    cp -a "$config_file" "$backup_file"
+    local tmp_cfg
+    tmp_cfg=$(mktemp)
+    if ! jq '.inbounds = [(.inbounds // [])[] | select(.protocol != "shadowsocks" and .tag != "ss-in")]' \
+        "$clean_src" > "$tmp_cfg"; then
+        rm -f "$tmp_cfg" "$clean_src"
+        warn "更新 ${config_file} 失败."
+        exit 1
+    fi
+    rm -f "$clean_src"
+    mv "$tmp_cfg" "$config_file"
+
+    if id xray >/dev/null 2>&1; then
+        chown 0:xray "$config_file"
+        chmod 640 "$config_file"
+        mkdir -p /var/log/xray
+        chown -R xray:xray /var/log/xray
+    fi
+
+    find_xray_bin
+    local test_ok=0
+    if id xray >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+        sudo -u xray "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    else
+        "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    fi
+    if id xray >/dev/null 2>&1; then
+        chown -R xray:xray /var/log/xray
+    fi
+
+    if [[ $test_ok -ne 1 ]]; then
+        warn "配置校验失败, 正在自动回滚..."
+        mv "$backup_file" "$config_file"
+        exit 1
+    fi
+
+    restart_xray
+    rm -f "$backup_file" /root/_ss_url_ ~/_ss_url_
+    if [[ -n "${SUDO_USER:-}" ]]; then
+        local sudo_home
+        sudo_home=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+        [[ -n "$sudo_home" ]] && rm -f "${sudo_home}/_ss_url_"
+    fi
+
+    echo
+    echo -e "$green Shadowsocks (SS) 入站已移除, 现有 VLESS REALITY 服务正常运行! $none"
+    exit 0
+}
+
+# 支持子命令: 一键卸载 (uninstall) / 一键更换 SNI (sni) / 添加或移除 SS 入站 (ss / ss-remove)
 case "${1:-}" in
     uninstall|remove|--uninstall|-u)
         uninstall_xray "${2:-}"
         ;;
     sni|--sni)
         change_sni "${2:-}"
+        ;;
+    ss|--ss)
+        add_ss_inbound "${2:-}" "${3:-}" "${4:-}"
+        ;;
+    ss-remove|--ss-remove|remove-ss)
+        remove_ss_inbound
         ;;
 esac
 

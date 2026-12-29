@@ -175,6 +175,21 @@ bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install
 bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) sni www.example.com
 ```
 
+# 一键添加 / 移除 Shadowsocks 落地入站（适合链式代理）
+在现有 Xray 上追加一个 Shadowsocks 入站（默认端口 `28443`、加密 `aes-256-gcm`、自动随机强密码，输出 `ss://` 链接与二维码，绝不影响现有 VLESS REALITY `443`）：
+```
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) ss
+```
+如需自定义端口、加密方式或密码（用法：`ss [端口] [加密方式] [密码]`）：
+```
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) ss 28443
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) ss 28443 2022-blake3-aes-128-gcm
+```
+一键单独移除 Shadowsocks 入站（保留 VLESS REALITY）：
+```
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) ss-remove
+```
+
 # 私货
 对于喜欢V2rayN PAC模式的朋友，欢迎使用支持Reality的 [v2rayN-3.29-VLESS](https://github.com/crazypeace/v2rayN-3.29-VLESS)
 ![image](https://github.com/crazypeace/xray-vless-reality/assets/665889/c45c11a1-e326-4c70-9c55-8ec45608c472)
