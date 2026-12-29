@@ -222,5 +222,25 @@ bash install.sh
 _MYIP_="1.2.3.4" bash install.sh
 ```
 
+# Hysteria 2 独立一键脚本（UDP 443，可与 Xray TCP 443 共存）
+如果晚高峰丢包严重、需要 UDP 抗丢包备用节点，可单独部署 Hysteria 2（与 `install.sh` 的 Xray 服务完全独立，互不干扰；**请先在云安全组放行对应的 UDP 端口**）：
+
+- **交互式一键安装**（支持无域名自签 / 有域名 ACME 真证书 / 原生 UDP 端口跳跃）：
+  ```
+  bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/hy2.sh)
+  ```
+- **懒人一键安装**（IPv4 + UDP 443 + 本地自签证书 + 随机密码）：
+  ```
+  bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/hy2.sh) 4
+  ```
+- **开启原生端口跳跃**（例如监听 UDP `20000-50000`，需安全组放行 `UDP 20000-50000`）：
+  ```
+  bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/hy2.sh) 4 20000-50000
+  ```
+- **一键彻底卸载 Hysteria 2**（绝不影响现有 Xray 服务）：
+  ```
+  bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/hy2.sh) uninstall
+  ```
+
 # 用你的STAR告诉我这个Repo对你有用 Welcome STARs! :)
 [![Stargazers over time](https://starchart.cc/crazypeace/xray-vless-reality.svg)](https://starchart.cc/crazypeace/xray-vless-reality)
