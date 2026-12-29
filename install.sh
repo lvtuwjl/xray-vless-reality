@@ -150,7 +150,7 @@ uninstall_xray() {
     exit 0
 }
 
-# 干净的默认 SNI 候选池 (52 个, 覆盖欧美/亚太日韩/开源/消费品牌, 避开 Xray 警告的 microsoft/apple/icloud/.cn/.ru/.ir)
+# 干净且国内可直连的默认 SNI 候选池 (46 个, 覆盖开源/开发/硬件/亚太/欧洲企业官网, 避开墙外站点及 microsoft/apple/icloud/.cn/.ru/.ir)
 SNI_CANDIDATES=(
     # 科技 / 硬件 / 芯片
     "www.amazon.com"
@@ -170,7 +170,7 @@ SNI_CANDIDATES=(
     "www.asus.com"
     "www.acer.com"
     "www.lenovo.com"
-    # 日韩 / 亚太常见大站 (亚太/新加坡/日本/香港 VPS 通常延迟很低)
+    # 日韩 / 亚太常见企业站 (亚太/新加坡/日本/香港 VPS 通常延迟很低)
     "www.sony.com"
     "www.sony.jp"
     "www.samsung.com"
@@ -181,7 +181,6 @@ SNI_CANDIDATES=(
     "www.toyota.com"
     "www.honda.com"
     "www.rakuten.co.jp"
-    "www.yahoo.co.jp"
     "www.ntt.com"
     "www.fujitsu.com"
     # 欧洲 / 工业 / 消费品牌 (相对冷门、不易撞车)
@@ -193,20 +192,15 @@ SNI_CANDIDATES=(
     "www.ikea.com"
     "www.adidas.com"
     "www.nike.com"
-    # 开源 / 开发 / 国际服务
+    # 开源 / 开发 / 国际服务 (国内可直连)
+    "www.rust-lang.org"
+    "www.python.org"
     "www.mozilla.org"
     "www.debian.org"
     "www.ubuntu.com"
-    "www.python.org"
-    "www.rust-lang.org"
-    "www.wikipedia.org"
-    "www.yahoo.com"
     "www.adobe.com"
     "www.salesforce.com"
     "www.sap.com"
-    "www.stripe.com"
-    "www.paypal.com"
-    "www.spotify.com"
     "www.ebay.com"
 )
 
