@@ -112,8 +112,23 @@ get_cert_sha256() {
         | sed -n 's/^.*=//p' | tr -d ':' | tr '[:upper:]' '[:lower:]'
 }
 
+# 校验并标准化 ACME CA 名称 (letsencrypt / zerossl)
+normalize_acme_ca() {
+    case "${1,,}" in
+        ""|letsencrypt|le)
+            printf '%s' "letsencrypt"
+            ;;
+        zerossl|zero)
+            printf '%s' "zerossl"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 # 渲染 /etc/hysteria/config.yaml
-# 参数: $1=config_path $2=port_spec $3=cert_mode(self|acme) $4=domain_or_sni $5=acme_email $6=password $7=cert_dir
+# 参数: $1=config_path $2=port_spec $3=cert_mode(self|acme) $4=domain_or_sni $5=acme_email $6=password $7=cert_dir $8=acme_ca(letsencrypt|zerossl)
 write_hy2_config() {
     local config_path="$1"
     local port_spec="$2"
@@ -122,6 +137,7 @@ write_hy2_config() {
     local acme_email="$5"
     local password="$6"
     local cert_dir="$7"
+    local acme_ca="${8:-letsencrypt}"
 
     mkdir -p "$(dirname "$config_path")"
 
@@ -133,6 +149,7 @@ acme:
   domains:
     - ${domain_or_sni}
   email: ${acme_email}
+  ca: ${acme_ca}
   type: http
 
 auth:
@@ -183,6 +200,27 @@ EOF
     else
         chmod 600 "$config_path"
     fi
+}
+
+# 等待 hysteria-server.service 启动就绪 (支持 ACME 证书签发耗时)
+# 参数: $1=start_epoch $2=max_wait_sec
+wait_for_hy2_start() {
+    local start_epoch="$1"
+    local max_wait="${2:-10}"
+    local elapsed=0
+
+    while (( elapsed < max_wait )); do
+        if ! systemctl is-active --quiet hysteria-server.service; then
+            return 1
+        fi
+        if journalctl -u hysteria-server.service --since "@${start_epoch}" --no-pager 2>/dev/null | grep -q "server up and running"; then
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    systemctl is-active --quiet hysteria-server.service
 }
 
 # 生成标准 Hysteria 2 分享链接
@@ -306,7 +344,8 @@ done
 default_sni=$(detect_default_sni)
 default_password=$(generate_password)
 
-# 参数模式: hy2.sh <4|6> [port_or_range] [sni_or_domain] [password] [acme_email]
+# 参数模式: hy2.sh <4|6> [port_or_range] [sni_or_domain] [password] [acme_email] [acme_ca]
+acme_ca="letsencrypt"
 if [[ $# -ge 1 ]]; then
     case "${1}" in
         4)
@@ -343,6 +382,10 @@ if [[ $# -ge 1 ]]; then
     acme_email="${5:-}"
     if [[ -n "$acme_email" ]]; then
         cert_mode="acme"
+        if ! acme_ca=$(normalize_acme_ca "${6:-}"); then
+            warn "ACME CA 参数无效: ${6} (仅支持 letsencrypt 或 zerossl)"
+            exit 1
+        fi
     else
         cert_mode="self"
     fi
@@ -351,6 +394,7 @@ if [[ $# -ge 1 ]]; then
     echo -e "$yellow 本机IP   = ${cyan}${ip}${none}"
     echo -e "$yellow UDP端口  = ${cyan}${port_spec}${none}"
     echo -e "$yellow 证书模式 = ${cyan}${cert_mode}${none}"
+    [[ "$cert_mode" == "acme" ]] && echo -e "$yellow ACME CA  = ${cyan}${acme_ca}${none}"
     echo -e "$yellow SNI/域名 = ${cyan}${domain_or_sni}${none}"
     echo -e "$yellow 密码     = ${cyan}${password}${none}"
     echo "----------------------------------------------------------------"
@@ -390,7 +434,7 @@ else
     # 证书模式: 1=无域名自签(默认) / 2=自有域名 ACME 真证书
     echo -e "请选择 ${yellow}TLS 证书方式${none}:"
     echo -e "  ${cyan}1${none}. 无域名 — 本地生成自签证书 (默认, 零成本开箱即用)"
-    echo -e "  ${cyan}2${none}. 有自有域名 — ACME 自动申请 Let's Encrypt 真证书 (需域名已解析到本机并开放 TCP 80)"
+    echo -e "  ${cyan}2${none}. 有自有域名 — ACME 自动申请真证书 (默认 Let's Encrypt, 限频时自动切换 ZeroSSL; 需开放 TCP 80)"
     read -p "$(echo -e "请输入 1 或 2 (默认 ${cyan}1${none}): ")" cert_choice
     if [[ "$cert_choice" == "2" ]]; then
         cert_mode="acme"
@@ -467,7 +511,7 @@ fi
 echo
 echo -e "$yellow配置 /etc/hysteria/config.yaml$none"
 echo "----------------------------------------------------------------"
-write_hy2_config "/etc/hysteria/config.yaml" "$port_spec" "$cert_mode" "$domain_or_sni" "$acme_email" "$password" "/etc/hysteria"
+write_hy2_config "/etc/hysteria/config.yaml" "$port_spec" "$cert_mode" "$domain_or_sni" "$acme_email" "$password" "/etc/hysteria" "$acme_ca"
 
 # 启动并设置开机自启
 echo
@@ -475,13 +519,38 @@ echo -e "$yellow启动并设置开机自启 hysteria-server.service$none"
 echo "----------------------------------------------------------------"
 systemctl daemon-reload
 systemctl enable hysteria-server.service >/dev/null 2>&1 || true
-systemctl restart hysteria-server.service
-sleep 2
+systemctl stop hysteria-server.service 2>/dev/null || true
+sleep 1
 
-if ! systemctl is-active --quiet hysteria-server.service; then
-    warn "Hysteria 2 启动失败! 最近日志如下:"
-    journalctl -u hysteria-server.service -n 25 --no-pager || true
-    exit 1
+max_wait=10
+if [[ "$cert_mode" == "acme" ]]; then
+    max_wait=45
+    echo -e "${cyan}正在通过 ${acme_ca} 申请 TLS 证书并启动服务 (最长等待 ${max_wait} 秒)...${none}"
+fi
+start_epoch=$(date +%s)
+systemctl start hysteria-server.service
+
+if ! wait_for_hy2_start "$start_epoch" "$max_wait"; then
+    fail_logs=$(journalctl -u hysteria-server.service --since "@${start_epoch}" -n 40 --no-pager 2>/dev/null || true)
+    if [[ "$cert_mode" == "acme" && "$acme_ca" == "letsencrypt" ]] && echo "$fail_logs" | grep -qiE "rateLimited|HTTP 429|too many certificates"; then
+        warn "检测到 Let's Encrypt 签发配额超限 (常见于公共二级域名), 自动切换至 ZeroSSL 重新签发..."
+        acme_ca="zerossl"
+        write_hy2_config "/etc/hysteria/config.yaml" "$port_spec" "$cert_mode" "$domain_or_sni" "$acme_email" "$password" "/etc/hysteria" "$acme_ca"
+        systemctl stop hysteria-server.service 2>/dev/null || true
+        sleep 1
+        echo -e "${cyan}正在通过 zerossl 申请 TLS 证书并启动服务 (最长等待 60 秒)...${none}"
+        start_epoch=$(date +%s)
+        systemctl start hysteria-server.service
+        if ! wait_for_hy2_start "$start_epoch" 60; then
+            warn "ZeroSSL 证书签发或服务启动失败! 最近日志如下:"
+            journalctl -u hysteria-server.service --since "@${start_epoch}" -n 30 --no-pager || true
+            exit 1
+        fi
+    else
+        warn "Hysteria 2 启动失败! 最近日志如下:"
+        journalctl -u hysteria-server.service --since "@${start_epoch}" -n 30 --no-pager || true
+        exit 1
+    fi
 fi
 
 # 生成分享链接与二维码
@@ -508,10 +577,13 @@ echo -e "$yellow SNI             = ${cyan}${domain_or_sni}${none}"
 if [[ "$cert_mode" == "self" ]]; then
     echo -e "$yellow 跳过证书验证    = ${cyan}true (insecure=1)${none}"
     echo -e "$yellow 证书 SHA256     = ${cyan}${cert_sha256}${none}"
+    echo -e "$yellow 伪装站点        = ${cyan}https://${domain_or_sni}/${none}"
 else
-    echo -e "$yellow TLS 证书        = ${cyan}ACME 自动签发 (Let's Encrypt)${none}"
+    ca_label="Let's Encrypt"
+    [[ "$acme_ca" == "zerossl" ]] && ca_label="ZeroSSL"
+    echo -e "$yellow TLS 证书        = ${cyan}ACME 自动签发 (${ca_label})${none}"
+    echo -e "$yellow 伪装站点        = ${cyan}https://rust-lang.org/${none}"
 fi
-echo -e "$yellow 伪装站点        = ${cyan}https://${domain_or_sni}/${none}"
 echo -e "$yellow 重要提醒        = ${magenta}请确保云安全组已放行 UDP ${port_spec} 端口!${none}"
 echo
 echo "---------- Hysteria 2 URL ----------"
