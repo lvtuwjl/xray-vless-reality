@@ -193,7 +193,7 @@ SNI_CANDIDATES=(
     "www.adidas.com"
     "www.nike.com"
     # 开源 / 开发 / 国际服务 (国内可直连)
-    "www.rust-lang.org"
+    "rust-lang.org"
     "www.python.org"
     "www.mozilla.org"
     "www.debian.org"
