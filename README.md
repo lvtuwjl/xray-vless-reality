@@ -165,6 +165,16 @@ bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install
 ```
 *(会自动停止并清理 Xray 程序/服务/配置/日志/geodata/`xray` 专用系统用户、`~/_vless_reality_url_` 以及本脚本写入的 BBR 配置，保留 `curl`/`wget`/`sudo`/`jq` 等基础系统工具，卸载后可直接重新一键部署。)*
 
+# 一键更换 SNI（保留原有 UUID / 端口 / 公私钥不变）
+自动测速优选一个干净的 TLS 1.3 + HTTP/2 域名并切换：
+```
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) sni
+```
+或者手动指定新域名（自动体检 TLS 1.3 + HTTP/2，失败自动回滚）：
+```
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) sni www.example.com
+```
+
 # 私货
 对于喜欢V2rayN PAC模式的朋友，欢迎使用支持Reality的 [v2rayN-3.29-VLESS](https://github.com/crazypeace/v2rayN-3.29-VLESS)
 ![image](https://github.com/crazypeace/xray-vless-reality/assets/665889/c45c11a1-e326-4c70-9c55-8ec45608c472)
@@ -180,16 +190,18 @@ bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install
 
 `port` 端口. 不写的话, 默认443
 
-`domain` 你指定的网站域名. 不写的话, 默认 learn.microsoft.com
+`domain` 你指定的网站域名. **不写的话, 自动从干净候选池实测 TLS 1.3 + HTTP/2 延迟并优选最佳 SNI**
 
-`UUID` 你的UUID. 不写的话, 自动生成
+`UUID` 你的UUID. 不写的话, 本地真随机生成
 
 例如,
 ```
+# 懒人一键部署 (IPv4 + 443 端口 + 自动优选 SNI + 自动随机 UUID/密钥)
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 4
 bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6
 bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443
-bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com
-bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 learn.microsoft.com 1b0b723f-0544-4f9c-8df8-2b8975c5e47a
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 www.amazon.com
+bash <(curl -fsSL https://github.com/lvtuwjl/xray-vless-reality/raw/main/install.sh) 6 443 www.amazon.com 1b0b723f-0544-4f9c-8df8-2b8975c5e47a
 ```
 
 # 脚本支持用环境变量设置参数

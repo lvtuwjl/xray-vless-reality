@@ -150,10 +150,293 @@ uninstall_xray() {
     exit 0
 }
 
-# 支持一键卸载: uninstall / remove / --uninstall / -u (可附加 -y 跳过确认)
+# 干净的默认 SNI 候选池 (避开 Xray 警告的 microsoft/apple/icloud/.cn/.ru/.ir)
+SNI_CANDIDATES=(
+    "www.amazon.com"
+    "aws.amazon.com"
+    "www.oracle.com"
+    "www.cisco.com"
+    "www.nvidia.com"
+    "www.intel.com"
+    "www.amd.com"
+    "www.mozilla.org"
+    "www.dell.com"
+    "www.sony.com"
+    "www.samsung.com"
+    "www.yahoo.com"
+    "www.logitech.com"
+    "www.asus.com"
+    "www.hp.com"
+)
+
+normalize_sni_domain() {
+    local d="$1"
+    d="${d#https://}"
+    d="${d#http://}"
+    d="${d%%/*}"
+    d="${d%%:*}"
+    printf '%s' "${d,,}"
+}
+
+is_risky_sni() {
+    local d="${1,,}"
+    [[ "$d" == *.ru || "$d" == *.ir || "$d" == *.cn || "$d" == *apple* || "$d" == *icloud* || "$d" == *microsoft* ]]
+}
+
+# 探测单个域名是否适合作为 REALITY SNI (必须支持 TLS 1.3 + HTTP/2 且无跨域名跳转)
+# 成功时 stdout 输出 TLS 握手耗时(毫秒) 并返回 0
+probe_sni_domain() {
+    local target="$1"
+    local result http_ver app_time redir_url http_code redir_host ms
+    result=$(LC_ALL=C curl -sS -o /dev/null --head --tlsv1.3 --http2 \
+        --connect-timeout 2 --max-time 3 \
+        -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+        -w '%{http_version}|%{time_appconnect}|%{redirect_url}|%{http_code}' \
+        "https://${target}" 2>/dev/null) || return 1
+
+    IFS='|' read -r http_ver app_time redir_url http_code <<< "$result"
+    [[ "$http_ver" == "2" ]] || return 1
+    [[ "$http_code" =~ ^[1-5][0-9]{2}$ ]] || return 1
+
+    if [[ -n "$redir_url" && "$redir_url" == http*://* ]]; then
+        redir_host=$(normalize_sni_domain "$redir_url")
+        if [[ -n "$redir_host" && "$redir_host" != "${target,,}" ]]; then
+            return 1
+        fi
+    fi
+
+    ms=$(LC_ALL=C awk -v t="$app_time" 'BEGIN { printf "%d", t * 1000 }')
+    [[ "$ms" -gt 0 ]] || ms=1
+    printf '%s' "$ms"
+    return 0
+}
+
+# 并行探测候选池, 按 TLS 1.3 + H2 握手延迟排序并从最快的前 3 个中随机优选一个
+# 结果保存在全局变量 SELECTED_SNI 和 SELECTED_SNI_MS 中
+select_best_sni() {
+    local exclude_domain="${1,,}"
+    local tmpdir idx d ms line pick_count pick_idx
+    local -a sorted_lines=()
+    local -a top_candidates=()
+
+    SELECTED_SNI=""
+    SELECTED_SNI_MS=""
+
+    echo -e "$yellow正在从当前 VPS 自动测速优选最合适的 SNI 域名 (TLS 1.3 + HTTP/2)...$none"
+    tmpdir=$(mktemp -d)
+    idx=0
+    for d in "${SNI_CANDIDATES[@]}"; do
+        (
+            if ms=$(probe_sni_domain "$d"); then
+                printf '%06d %s\n' "$ms" "$d" > "${tmpdir}/${idx}"
+            fi
+        ) &
+        idx=$((idx + 1))
+    done
+    wait
+
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && sorted_lines+=("$line")
+    done < <(cat "${tmpdir}"/* 2>/dev/null | sort -n)
+    rm -rf "$tmpdir"
+
+    if [[ ${#sorted_lines[@]} -eq 0 ]]; then
+        SELECTED_SNI="www.amazon.com"
+        SELECTED_SNI_MS=""
+        warn "自动探测候选域名未全部连通, 回退使用默认干净域名: ${SELECTED_SNI}"
+        return 0
+    fi
+
+    echo -e "${green}自动探测完成, 当前 VPS 延迟最低的前 3 个可用 SNI:${none}"
+    local rank=1
+    for line in "${sorted_lines[@]}"; do
+        ms=$((10#${line%% *}))
+        d="${line#* }"
+        if [[ $rank -le 3 ]]; then
+            echo -e "  ${rank}. ${cyan}${d}${none} (${ms}ms)"
+        fi
+        if [[ -n "$exclude_domain" && "${d,,}" == "$exclude_domain" ]]; then
+            rank=$((rank + 1))
+            continue
+        fi
+        if [[ ${#top_candidates[@]} -lt 3 ]]; then
+            top_candidates+=("${ms}|${d}")
+        fi
+        rank=$((rank + 1))
+    done
+
+    if [[ ${#top_candidates[@]} -eq 0 ]]; then
+        line="${sorted_lines[0]}"
+        ms=$((10#${line%% *}))
+        d="${line#* }"
+        top_candidates+=("${ms}|${d}")
+    fi
+
+    pick_count=${#top_candidates[@]}
+    pick_idx=$((RANDOM % pick_count))
+    SELECTED_SNI_MS="${top_candidates[$pick_idx]%%|*}"
+    SELECTED_SNI="${top_candidates[$pick_idx]#*|}"
+    echo -e "${yellow}已自动优选 SNI: ${cyan}${SELECTED_SNI}${none} (${SELECTED_SNI_MS}ms)"
+    return 0
+}
+
+change_sni() {
+    require_root
+    local target_domain="$1"
+    local config_file="/usr/local/etc/xray/config.json"
+    local backup_file="/usr/local/etc/xray/config.json.bak"
+
+    if [[ ! -f "$config_file" ]]; then
+        warn "未找到 ${config_file}, 请先部署 Xray 再更换 SNI."
+        exit 1
+    fi
+    if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get -y install curl jq -qq
+    fi
+
+    local current_sni
+    current_sni=$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0] // empty' "$config_file" 2>/dev/null || true)
+    echo
+    echo -e "$yellow当前 SNI = ${cyan}${current_sni:-未知}${none}"
+    echo "----------------------------------------------------------------"
+
+    if [[ -n "$target_domain" ]]; then
+        target_domain=$(normalize_sni_domain "$target_domain")
+        if [[ -z "$target_domain" ]]; then
+            error
+            exit 1
+        fi
+        if is_risky_sni "$target_domain"; then
+            warn "警告: ${target_domain} 命中 Xray 提示的高风险域名名单 (microsoft/apple/icloud/.cn/.ru/.ir), 建议换用其他域名."
+        fi
+        local ms
+        if ms=$(probe_sni_domain "$target_domain"); then
+            echo -e "${green}域名体检通过: ${cyan}${target_domain}${none} (支持 TLS 1.3 + HTTP/2, 握手 ${ms}ms)"
+        else
+            warn "注意: ${target_domain} 未通过 TLS 1.3 + HTTP/2 无跳转检测, 可能不适合作为 REALITY SNI. 如仍要强制使用请按回车, 否则 Ctrl+C 取消."
+            pause
+        fi
+    else
+        select_best_sni "$current_sni"
+        target_domain="$SELECTED_SNI"
+    fi
+
+    cp -a "$config_file" "$backup_file"
+    local tmp_cfg
+    tmp_cfg=$(mktemp)
+    if ! jq --arg d "$target_domain" \
+        '.inbounds[0].streamSettings.realitySettings.dest = ($d + ":443") | .inbounds[0].streamSettings.realitySettings.serverNames = [$d]' \
+        "$config_file" > "$tmp_cfg"; then
+        rm -f "$tmp_cfg"
+        warn "更新 ${config_file} 失败, 未做修改."
+        exit 1
+    fi
+    mv "$tmp_cfg" "$config_file"
+
+    if id xray >/dev/null 2>&1; then
+        chown 0:xray "$config_file"
+        chmod 640 "$config_file"
+        mkdir -p /var/log/xray
+        chown -R xray:xray /var/log/xray
+    fi
+
+    find_xray_bin
+    local test_ok=0
+    if id xray >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+        sudo -u xray "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    else
+        "$XRAY_BIN" run -test -c "$config_file" && test_ok=1
+    fi
+    if id xray >/dev/null 2>&1; then
+        chown -R xray:xray /var/log/xray
+    fi
+
+    if [[ $test_ok -ne 1 ]]; then
+        warn "新配置校验失败, 正在自动回滚旧配置..."
+        mv "$backup_file" "$config_file"
+        exit 1
+    fi
+
+    restart_xray
+    sleep 1
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet xray; then
+        warn "重启 Xray 失败, 正在自动回滚旧配置..."
+        mv "$backup_file" "$config_file"
+        restart_xray
+        exit 1
+    fi
+    rm -f "$backup_file"
+
+    # 重新生成节点链接与二维码
+    local port uuid private_key public_key shortid fingerprint spiderx ip host_part vless_reality_url
+    port=$(jq -r '.inbounds[0].port' "$config_file")
+    uuid=$(jq -r '.inbounds[0].settings.clients[0].id' "$config_file")
+    private_key=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$config_file")
+    shortid=$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // ""' "$config_file")
+    fingerprint="chrome"
+    spiderx=""
+
+    if generate_x25519_keys "$private_key"; then
+        public_key="$X25519_PUB"
+    else
+        warn "从现有私钥推导公钥失败, 请手动核对客户端公钥."
+        public_key=""
+    fi
+
+    # 尽量保留原 ~/_vless_reality_url_ 中的服务器地址 (含 IPv6 方括号)
+    if [[ -f ~/_vless_reality_url_ ]]; then
+        local old_url
+        old_url=$(head -n 1 ~/_vless_reality_url_)
+        host_part=$(printf '%s' "$old_url" | sed -nE 's#^vless://[^@]+@(\[[^]]+\]|[^:/?]+):[0-9]+.*#\1#p')
+    fi
+    if [[ -z "$host_part" ]]; then
+        ip=$(curl -4s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+        if [[ -z "$ip" ]]; then
+            ip=$(curl -6s -m 3 https://www.cloudflare.com/cdn-cgi/trace | grep -oP "ip=\K.*$")
+            [[ -n "$ip" ]] && host_part="[${ip}]"
+        else
+            host_part="$ip"
+        fi
+    fi
+
+    vless_reality_url="vless://${uuid}@${host_part}:${port}?flow=xtls-rprx-vision&encryption=none&type=tcp&security=reality&sni=${target_domain}&fp=${fingerprint}&pbk=${public_key}&sid=${shortid}&spx=${spiderx}#VLESS_R_${host_part}"
+
+    echo
+    echo -e "$green SNI 已成功更换为: ${cyan}${target_domain}${none}"
+    echo -e "$yellow提示: 已有客户端只需把原节点的 SNI 字段改成 ${cyan}${target_domain}${yellow} 即可生效, 无需重新导入!$none"
+    echo
+    echo "---------- 新 VLESS Reality URL ----------"
+    echo -e "${cyan}${vless_reality_url}${none}"
+    echo
+    if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t UTF8 "$vless_reality_url"
+        (
+            umask 077
+            echo "$vless_reality_url" > ~/_vless_reality_url_
+            chmod 600 ~/_vless_reality_url_
+            echo "以下两个二维码完全一样的内容" >> ~/_vless_reality_url_
+            qrencode -t UTF8 "$vless_reality_url" >> ~/_vless_reality_url_
+            qrencode -t ANSI "$vless_reality_url" >> ~/_vless_reality_url_
+        )
+    else
+        (
+            umask 077
+            echo "$vless_reality_url" > ~/_vless_reality_url_
+            chmod 600 ~/_vless_reality_url_
+        )
+    fi
+    echo "新节点信息已更新到 ~/_vless_reality_url_"
+    exit 0
+}
+
+# 支持子命令: 一键卸载 (uninstall) / 一键更换 SNI (sni)
 case "${1:-}" in
     uninstall|remove|--uninstall|-u)
         uninstall_xray "${2:-}"
+        ;;
+    sni|--sni)
+        change_sni "${2:-}"
         ;;
 esac
 
@@ -243,14 +526,18 @@ if [[ $_use_env_vars -eq 1 ]]; then
         port=443
     fi
 
-    # _MYDOMAIN_: 域名, 默认 learn.microsoft.com
+    # _MYDOMAIN_: 域名, 未指定时自动测速优选干净 SNI
     if [[ -n "${_MYDOMAIN_}" ]]; then
-        domain="${_MYDOMAIN_}"
+        domain=$(normalize_sni_domain "${_MYDOMAIN_}")
+        if is_risky_sni "$domain"; then
+            warn "警告: ${domain} 命中 Xray 提示的高风险域名名单, 建议换用其他域名."
+        fi
     else
-        domain="learn.microsoft.com"
+        select_best_sni
+        domain="$SELECTED_SNI"
     fi
 
-    # _MYUUID_: UUID, 默认使用种子生成的 UUID
+    # _MYUUID_: UUID, 默认使用真随机 UUID
     if [[ -n "${_MYUUID_}" ]]; then
         uuid="${_MYUUID_}"
     else
@@ -295,10 +582,16 @@ elif [ $# -ge 1 ]; then
       port=443
     fi
 
-    # 第3个参数是域名
+    # 第3个参数是域名, 未指定时自动测速优选干净 SNI
     domain=${3}
     if [[ -z $domain ]]; then
-      domain="learn.microsoft.com"
+      select_best_sni
+      domain="$SELECTED_SNI"
+    else
+      domain=$(normalize_sni_domain "$domain")
+      if is_risky_sni "$domain"; then
+        warn "警告: ${domain} 命中 Xray 提示的高风险域名名单, 建议换用其他域名."
+      fi
     fi
 
     # 第4个参数是UUID
@@ -524,9 +817,23 @@ fi
 
 # 目标网站
 if [[ -z $domain ]]; then
-  echo -e "请输入一个 ${magenta}合适的域名${none} Input the domain"
-  read -p "(例如: learn.microsoft.com): " domain
-  [ -z "$domain" ] && domain="learn.microsoft.com"
+  select_best_sni
+  default_domain="$SELECTED_SNI"
+  echo -e "请输入一个 ${magenta}合适的域名${none} Input the domain (直接回车使用自动优选)"
+  read -p "$(echo -e "(默认自动优选 Default: ${cyan}${default_domain}$none): ")" domain
+  if [[ -z "$domain" ]]; then
+    domain="$default_domain"
+  else
+    domain=$(normalize_sni_domain "$domain")
+    if is_risky_sni "$domain"; then
+      warn "警告: ${domain} 命中 Xray 提示的高风险域名名单 (microsoft/apple/icloud/.cn/.ru/.ir), 建议换用其他域名."
+    fi
+    if ms=$(probe_sni_domain "$domain"); then
+      echo -e "${green}域名体检通过: ${cyan}${domain}${none} (支持 TLS 1.3 + HTTP/2, 握手 ${ms}ms)"
+    else
+      warn "提示: ${domain} 未通过 TLS 1.3 + HTTP/2 无跳转检测, 如连接异常可用 install.sh sni 随时更换."
+    fi
+  fi
 
   echo
   echo
