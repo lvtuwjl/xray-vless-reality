@@ -317,6 +317,23 @@ select_best_sni() {
     return 0
 }
 
+# 清理旧版 config.json 中的 JSONC 注释 (// 和 /* */), 保留字符串字面量内容不变
+strip_jsonc_comments() {
+    local src="$1"
+    if command -v perl >/dev/null 2>&1; then
+        perl -0777 -pe 's{("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/}{$1 // ""}gse' "$src"
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$src" <<'PY'
+import re, sys
+s = open(sys.argv[1], encoding="utf-8").read()
+pattern = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', re.S)
+sys.stdout.write(pattern.sub(lambda m: m.group(1) or "", s))
+PY
+    else
+        cat "$src"
+    fi
+}
+
 change_sni() {
     require_root
     local target_domain="$1"
@@ -332,8 +349,23 @@ change_sni() {
         apt-get -y install curl jq -qq
     fi
 
+    # 兼容旧版带 // 注释的 config.json (自动清理注释为标准 JSON 后交给 jq 处理)
+    local clean_src
+    clean_src=$(mktemp)
+    if jq empty "$config_file" >/dev/null 2>&1; then
+        cp "$config_file" "$clean_src"
+    else
+        echo -e "$yellow检测到 ${config_file} 包含 JSONC 注释, 正在自动兼容解析并转为标准 JSON...$none"
+        strip_jsonc_comments "$config_file" > "$clean_src"
+        if ! jq empty "$clean_src" >/dev/null 2>&1; then
+            rm -f "$clean_src"
+            warn "无法解析 ${config_file}, 请检查 JSON 格式是否损坏."
+            exit 1
+        fi
+    fi
+
     local current_sni
-    current_sni=$(jq -r '.inbounds[0].streamSettings.realitySettings.serverNames[0] // empty' "$config_file" 2>/dev/null || true)
+    current_sni=$(jq -r '[.inbounds[] | select(.streamSettings.security == "reality")][0].streamSettings.realitySettings.serverNames[0] // empty' "$clean_src" 2>/dev/null || true)
     echo
     echo -e "$yellow当前 SNI = ${cyan}${current_sni:-未知}${none}"
     echo "----------------------------------------------------------------"
@@ -341,6 +373,7 @@ change_sni() {
     if [[ -n "$target_domain" ]]; then
         target_domain=$(normalize_sni_domain "$target_domain")
         if [[ -z "$target_domain" ]]; then
+            rm -f "$clean_src"
             error
             exit 1
         fi
@@ -363,12 +396,13 @@ change_sni() {
     local tmp_cfg
     tmp_cfg=$(mktemp)
     if ! jq --arg d "$target_domain" \
-        '.inbounds[0].streamSettings.realitySettings.dest = ($d + ":443") | .inbounds[0].streamSettings.realitySettings.serverNames = [$d]' \
-        "$config_file" > "$tmp_cfg"; then
-        rm -f "$tmp_cfg"
+        '(.inbounds[] | select(.streamSettings.security == "reality") | .streamSettings.realitySettings) |= (.dest = ($d + ":443") | .serverNames = [$d])' \
+        "$clean_src" > "$tmp_cfg"; then
+        rm -f "$tmp_cfg" "$clean_src"
         warn "更新 ${config_file} 失败, 未做修改."
         exit 1
     fi
+    rm -f "$clean_src"
     mv "$tmp_cfg" "$config_file"
 
     if id xray >/dev/null 2>&1; then
@@ -407,10 +441,10 @@ change_sni() {
 
     # 重新生成节点链接与二维码
     local port uuid private_key public_key shortid fingerprint spiderx ip host_part vless_reality_url
-    port=$(jq -r '.inbounds[0].port' "$config_file")
-    uuid=$(jq -r '.inbounds[0].settings.clients[0].id' "$config_file")
-    private_key=$(jq -r '.inbounds[0].streamSettings.realitySettings.privateKey' "$config_file")
-    shortid=$(jq -r '.inbounds[0].streamSettings.realitySettings.shortIds[0] // ""' "$config_file")
+    port=$(jq -r '[.inbounds[] | select(.streamSettings.security == "reality")][0].port' "$config_file")
+    uuid=$(jq -r '[.inbounds[] | select(.streamSettings.security == "reality")][0].settings.clients[0].id' "$config_file")
+    private_key=$(jq -r '[.inbounds[] | select(.streamSettings.security == "reality")][0].streamSettings.realitySettings.privateKey' "$config_file")
+    shortid=$(jq -r '[.inbounds[] | select(.streamSettings.security == "reality")][0].streamSettings.realitySettings.shortIds[0] // ""' "$config_file")
     fingerprint="chrome"
     spiderx=""
 
